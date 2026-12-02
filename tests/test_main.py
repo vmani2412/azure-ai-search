@@ -5,7 +5,14 @@ from httpx import ASGITransport, AsyncClient, MockTransport, Request, Response
 
 from app.logging_conf import JsonFormatter, request_id_var, setup_logging
 from app.main import app, get_azure_sync, get_llm, get_qdrant, get_search
-from app.mcp_server import get_commit_diff, get_deployment_timestamps, get_recent_commits, mcp
+from app.mcp_server import (
+    MCP_SEARCH_TOOL_DEFINITIONS,
+    execute_mcp_tool,
+    get_commit_diff,
+    get_deployment_timestamps,
+    get_recent_commits,
+    mcp,
+)
 from app.services.azure_sync import AzureSyncError
 from app.services.llm import (
     ContentFilterError,
@@ -251,3 +258,130 @@ async def test_mcp_git_and_deployment_tools() -> None:
         assert d_resp.json()["target"] == "HEAD"
 
     assert mcp is not None
+
+
+async def test_mcp_tool_description_selection_and_execution() -> None:
+    def dummy_handler(request: Request) -> Response:
+        url = str(request.url)
+        if "/users" in url:
+            return Response(
+                200,
+                json={
+                    "users": [
+                        {
+                            "id": 1,
+                            "firstName": "Emily",
+                            "lastName": "Johnson",
+                            "age": 28,
+                            "email": "emily.johnson@x.dummyjson.com",
+                            "company": {
+                                "name": "Dooley, Kozey and Cronin",
+                                "title": "Sales Manager",
+                            },
+                            "address": {"city": "Phoenix", "country": "United States"},
+                        }
+                    ]
+                },
+            )
+        if "/recipes" in url:
+            return Response(
+                200,
+                json={
+                    "recipes": [
+                        {
+                            "id": 1,
+                            "name": "Classic Margherita Pizza",
+                            "cuisine": "Italian",
+                            "difficulty": "Easy",
+                            "caloriesPerServing": 300,
+                            "ingredients": ["Pizza dough", "Tomato sauce", "Mozzarella"],
+                        }
+                    ]
+                },
+            )
+        return Response(404)
+
+    tool_names = [t["function"]["name"] for t in MCP_SEARCH_TOOL_DEFINITIONS]
+    assert tool_names == ["search_users", "search_recipes"]
+
+    async with AsyncClient(transport=MockTransport(dummy_handler)) as mock_client:
+        u_res = await execute_mcp_tool("search_users", {"query": "Emily"}, http_client=mock_client)
+        assert u_res["selected_tool"] == "search_users"
+        assert u_res["source_url"] == "https://dummyjson.com/users"
+        assert u_res["total_found"] == 1
+        assert "Emily Johnson" in u_res["context"]
+
+        r_res = await execute_mcp_tool(
+            "search_recipes", {"query": "Pizza"}, http_client=mock_client
+        )
+        assert r_res["selected_tool"] == "search_recipes"
+        assert r_res["source_url"] == "https://dummyjson.com/recipes"
+        assert r_res["total_found"] == 1
+        assert "Classic Margherita Pizza" in r_res["context"]
+
+    class NoToolLLM(StubLLM):
+        async def select_mcp_tool(
+            self, message: str, tools: list[dict[str, object]]
+        ) -> tuple[str, dict[str, object]] | None:
+            return None
+
+    app.dependency_overrides[get_llm] = lambda: NoToolLLM(
+        LLMResult(text="unused", prompt_tokens=0, completion_tokens=0, retries=0)
+    )  # type: ignore[return-value]
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            resp = await ac.post("/mcp/search", json={"message": "unrelated question"})
+            assert resp.status_code == 200
+            assert resp.json()["selected_tool"] == "none"
+            assert resp.json()["answer"] == "Requested data is not available."
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_mcp_hitl_approve_and_reject_flow() -> None:
+    class ToolSelectingLLM(StubLLM):
+        async def select_mcp_tool(
+            self, message: str, tools: list[dict[str, object]]
+        ) -> tuple[str, dict[str, object]] | None:
+            return "search_users", {"query": "Emily", "limit": 3}
+
+    app.dependency_overrides[get_llm] = lambda: ToolSelectingLLM(
+        LLMResult(
+            text="Emily's email is emily@example.com",
+            prompt_tokens=15,
+            completion_tokens=8,
+            retries=0,
+        )
+    )  # type: ignore[return-value]
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            # 1. Request with require_approval=True pauses and returns approval_id
+            plan_resp = await ac.post(
+                "/mcp/search",
+                json={"message": "Find Emily's email", "require_approval": True},
+            )
+            assert plan_resp.status_code == 200
+            plan = plan_resp.json()
+            assert plan["status"] == "pending_approval"
+            assert plan["selected_tool"] == "search_users"
+            assert plan["source_url"] == "https://dummyjson.com/users"
+            approval_id = plan["approval_id"]
+            assert approval_id
+
+            # 2. Rejecting cancels execution cleanly
+            rej_resp = await ac.post(
+                "/mcp/search/confirm",
+                json={"approval_id": approval_id, "approved": False},
+            )
+            assert rej_resp.status_code == 200
+            assert rej_resp.json()["status"] == "rejected"
+            assert "rejected" in rej_resp.json()["answer"].lower()
+
+            # 3. Re-confirming the same approval_id returns 404
+            missing_resp = await ac.post(
+                "/mcp/search/confirm",
+                json={"approval_id": approval_id, "approved": True},
+            )
+            assert missing_resp.status_code == 404
+    finally:
+        app.dependency_overrides.clear()

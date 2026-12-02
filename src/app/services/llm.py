@@ -5,6 +5,7 @@ prompt/model portability (Azure OpenAI / Claude / Gemini) a one-file change.
 """
 
 import asyncio
+import json
 import logging
 import random
 from collections.abc import Awaitable, Callable
@@ -190,3 +191,40 @@ class LLMClient:
                 retries=retries,
             )
         raise RateLimitExhaustedError(last_retry_after)
+
+    async def select_mcp_tool(
+        self,
+        message: str,
+        tools: list[dict[str, Any]],
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Let the LLM choose the best MCP tool based on MCP tool descriptions."""
+        resp = await self._completions.create(
+            model=self._s.azure_openai_deployment,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are an MCP tool router. Read the available MCP tool descriptions "
+                        "and call the single best tool to answer the user's request. "
+                        "Pass a concise search keyword for `query` (or '' to list records). "
+                        "If no tool matches the request, do not call any tool."
+                    ),
+                },
+                {"role": "user", "content": message},
+            ],
+            tools=tools,
+            tool_choice="auto",
+            max_completion_tokens=300,
+        )
+        tool_calls = getattr(resp.choices[0].message, "tool_calls", None)
+        if not tool_calls:
+            return None
+        first_call = tool_calls[0]
+        fn = first_call.function
+        raw_args = getattr(fn, "arguments", "{}")
+        try:
+            parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+        except json.JSONDecodeError:
+            parsed = {}
+        args: dict[str, Any] = parsed if isinstance(parsed, dict) else {}
+        return str(fn.name), args
