@@ -1,5 +1,6 @@
 """Git / CI-CD MCP Server using FastMCP to inspect commits, diffs, and deployments."""
 
+import json
 import re
 import subprocess
 from collections.abc import Callable
@@ -226,6 +227,275 @@ def _mcp_get_commit_diff(target: str = "HEAD", stat_only: bool = False) -> dict[
 )
 async def _mcp_get_deployment_timestamps(limit: int = 5) -> dict[str, Any]:
     return await get_deployment_timestamps(limit=limit)
+
+
+DUMMYJSON_USERS_URL = "https://dummyjson.com/users"
+DUMMYJSON_RECIPES_URL = "https://dummyjson.com/recipes"
+
+SEARCH_USERS_DESCRIPTION = (
+    "Search and retrieve user profiles (name, age, gender, email, phone, username, "
+    "company, job title, role, city, country) from https://dummyjson.com/users. "
+    "Use this tool for any question about people, users, employees, contacts, emails, or roles."
+)
+
+SEARCH_RECIPES_DESCRIPTION = (
+    "Search and retrieve food recipes (dish name, cuisine, difficulty, prep/cook time, "
+    "calories, rating, meal type, ingredients, cooking instructions) from "
+    "https://dummyjson.com/recipes. Use this tool for any question about food, cooking, "
+    "meals, dishes, ingredients, or cuisines."
+)
+
+MCP_SEARCH_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_users",
+            "description": SEARCH_USERS_DESCRIPTION,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": (
+                            "Concise person name or keyword to search (e.g. 'Emily', 'Johnson'), "
+                            "or empty string '' to list users."
+                        ),
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of users to return (1-20).",
+                        "default": 5,
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_recipes",
+            "description": SEARCH_RECIPES_DESCRIPTION,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": (
+                            "Concise dish, ingredient, or cuisine keyword "
+                            "(e.g. 'Pizza', 'Pasta', 'Chicken'), or '' to list recipes."
+                        ),
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of recipes to return (1-20).",
+                        "default": 5,
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+]
+
+
+def _format_user(u: dict[str, Any]) -> dict[str, Any]:
+    raw_company = u.get("company")
+    company: dict[str, Any] = raw_company if isinstance(raw_company, dict) else {}
+    raw_address = u.get("address")
+    address: dict[str, Any] = raw_address if isinstance(raw_address, dict) else {}
+    return {
+        "id": u.get("id"),
+        "name": f"{u.get('firstName', '')} {u.get('lastName', '')}".strip(),
+        "age": u.get("age"),
+        "gender": u.get("gender"),
+        "email": u.get("email"),
+        "phone": u.get("phone"),
+        "username": u.get("username"),
+        "role": u.get("role"),
+        "company": company.get("name"),
+        "title": company.get("title"),
+        "city": address.get("city"),
+        "country": address.get("country"),
+    }
+
+
+def _format_recipe(r: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": r.get("id"),
+        "name": r.get("name"),
+        "cuisine": r.get("cuisine"),
+        "difficulty": r.get("difficulty"),
+        "prepTimeMinutes": r.get("prepTimeMinutes"),
+        "cookTimeMinutes": r.get("cookTimeMinutes"),
+        "caloriesPerServing": r.get("caloriesPerServing"),
+        "rating": r.get("rating"),
+        "mealType": r.get("mealType"),
+        "ingredients": r.get("ingredients"),
+        "instructions": r.get("instructions"),
+    }
+
+
+async def search_users(
+    query: str = "",
+    limit: int = 5,
+    http_client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Search users from https://dummyjson.com/users."""
+    safe_limit = max(1, min(limit, 20))
+    term = query.strip()
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=10.0)
+    try:
+        if term:
+            resp = await client.get(
+                f"{DUMMYJSON_USERS_URL}/search",
+                params={"q": term, "limit": safe_limit},
+            )
+        else:
+            resp = await client.get(DUMMYJSON_USERS_URL, params={"limit": safe_limit})
+        resp.raise_for_status()
+        data: dict[str, Any] = resp.json()
+        raw_users = data.get("users")
+        users = (
+            [_format_user(u) for u in raw_users if isinstance(u, dict)]
+            if isinstance(raw_users, list)
+            else []
+        )
+
+        if not users and " " in term:
+            first_word = term.split()[0]
+            retry = await client.get(
+                f"{DUMMYJSON_USERS_URL}/search",
+                params={"q": first_word, "limit": safe_limit},
+            )
+            if retry.status_code == 200:
+                retry_users = retry.json().get("users")
+                if isinstance(retry_users, list):
+                    users = [_format_user(u) for u in retry_users if isinstance(u, dict)]
+                    term = first_word
+    finally:
+        if owns_client:
+            await client.aclose()
+
+    context_lines = [
+        f"[Source: {DUMMYJSON_USERS_URL}]\n"
+        + "\n".join(f"{k}: {v}" for k, v in u.items() if v not in (None, ""))
+        for u in users
+    ]
+    return {
+        "selected_tool": "search_users",
+        "source_url": DUMMYJSON_USERS_URL,
+        "search_term": term,
+        "total_found": len(users),
+        "results": users,
+        "context": "\n\n".join(context_lines),
+    }
+
+
+async def search_recipes(
+    query: str = "",
+    limit: int = 5,
+    http_client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Search recipes from https://dummyjson.com/recipes."""
+    safe_limit = max(1, min(limit, 20))
+    term = query.strip()
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=10.0)
+    try:
+        if term:
+            resp = await client.get(
+                f"{DUMMYJSON_RECIPES_URL}/search",
+                params={"q": term, "limit": safe_limit},
+            )
+        else:
+            resp = await client.get(DUMMYJSON_RECIPES_URL, params={"limit": safe_limit})
+        resp.raise_for_status()
+        data: dict[str, Any] = resp.json()
+        raw_recipes = data.get("recipes")
+        recipes = (
+            [_format_recipe(r) for r in raw_recipes if isinstance(r, dict)]
+            if isinstance(raw_recipes, list)
+            else []
+        )
+
+        if not recipes and " " in term:
+            for word in term.split():
+                retry = await client.get(
+                    f"{DUMMYJSON_RECIPES_URL}/search",
+                    params={"q": word, "limit": safe_limit},
+                )
+                if retry.status_code == 200:
+                    retry_recipes = retry.json().get("recipes")
+                    if isinstance(retry_recipes, list) and retry_recipes:
+                        recipes = [_format_recipe(r) for r in retry_recipes if isinstance(r, dict)]
+                        term = word
+                        break
+    finally:
+        if owns_client:
+            await client.aclose()
+
+    context_lines = [
+        f"[Source: {DUMMYJSON_RECIPES_URL}]\n"
+        + "\n".join(f"{k}: {v}" for k, v in r.items() if v not in (None, ""))
+        for r in recipes
+    ]
+    return {
+        "selected_tool": "search_recipes",
+        "source_url": DUMMYJSON_RECIPES_URL,
+        "search_term": term,
+        "total_found": len(recipes),
+        "results": recipes,
+        "context": "\n\n".join(context_lines),
+    }
+
+
+async def execute_mcp_tool(
+    tool_name: str,
+    arguments: dict[str, Any],
+    http_client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Dispatch the MCP tool selected by the LLM based on tool descriptions."""
+    query = str(arguments.get("query") or "")
+    raw_limit = arguments.get("limit", 5)
+    limit = int(raw_limit) if isinstance(raw_limit, int | str) and str(raw_limit).isdigit() else 5
+
+    if tool_name == "search_users":
+        return await search_users(query=query, limit=limit, http_client=http_client)
+    if tool_name == "search_recipes":
+        return await search_recipes(query=query, limit=limit, http_client=http_client)
+    return {
+        "selected_tool": tool_name,
+        "source_url": "",
+        "search_term": query,
+        "total_found": 0,
+        "results": [],
+        "context": "",
+    }
+
+
+def parse_tool_arguments(raw_args: str | dict[str, Any] | None) -> dict[str, Any]:
+    """Safely parse JSON tool arguments returned by LLM function calling."""
+    if isinstance(raw_args, dict):
+        return raw_args
+    if not raw_args:
+        return {}
+    try:
+        parsed = json.loads(raw_args)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+@mcp.tool(name="search_users", description=SEARCH_USERS_DESCRIPTION)
+async def _mcp_search_users(query: str = "", limit: int = 5) -> dict[str, Any]:
+    return await search_users(query=query, limit=limit)
+
+
+@mcp.tool(name="search_recipes", description=SEARCH_RECIPES_DESCRIPTION)
+async def _mcp_search_recipes(query: str = "", limit: int = 5) -> dict[str, Any]:
+    return await search_recipes(query=query, limit=limit)
 
 
 if __name__ == "__main__":  # pragma: no cover

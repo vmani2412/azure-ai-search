@@ -2,18 +2,38 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Annotated
+from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.config import get_settings
 from app.logging_conf import request_id_var, setup_logging
-from app.mcp_server import get_commit_diff, get_deployment_timestamps, get_recent_commits
-from app.schemas import AzureSyncResponse, ChatRequest, ChatResponse, IngestResponse
+from app.mcp_server import (
+    DUMMYJSON_RECIPES_URL,
+    DUMMYJSON_USERS_URL,
+    MCP_SEARCH_TOOL_DEFINITIONS,
+    execute_mcp_tool,
+    get_commit_diff,
+    get_deployment_timestamps,
+    get_recent_commits,
+)
+from app.schemas import (
+    AzureSyncResponse,
+    ChatRequest,
+    ChatResponse,
+    IngestResponse,
+    MCPConfirmRequest,
+    MCPSearchResponse,
+)
 from app.services.azure_sync import AzureSyncError, AzureSyncService
-from app.services.llm import ContentFilterError, LLMClient, RateLimitExhaustedError
+from app.services.llm import (
+    NO_DATA_MESSAGE,
+    ContentFilterError,
+    LLMClient,
+    RateLimitExhaustedError,
+)
 from app.services.qdrant import QdrantService
 from app.services.search import SearchClient
 
@@ -164,6 +184,135 @@ async def mcp_diff(target: str = "HEAD", stat_only: bool = False) -> dict[str, o
 @app.get("/mcp/deployments")
 async def mcp_deployments(limit: int = 5) -> dict[str, object]:
     return await get_deployment_timestamps(limit=limit)
+
+
+_pending_approvals: dict[str, dict[str, Any]] = {}
+
+
+def _tool_source_url(tool_name: str) -> str:
+    if tool_name == "search_users":
+        return DUMMYJSON_USERS_URL
+    if tool_name == "search_recipes":
+        return DUMMYJSON_RECIPES_URL
+    return ""
+
+
+@app.post("/mcp/search", response_model=MCPSearchResponse)
+async def mcp_auto_search(
+    req: ChatRequest,
+    llm: Annotated[LLMClient, Depends(get_llm)],
+) -> MCPSearchResponse:
+    selection = await llm.select_mcp_tool(req.message, MCP_SEARCH_TOOL_DEFINITIONS)
+    if selection is None:
+        return MCPSearchResponse(
+            status="completed",
+            selected_tool="none",
+            source_url="",
+            search_term="",
+            total_found=0,
+            answer=NO_DATA_MESSAGE,
+            results=[],
+            prompt_tokens=0,
+            completion_tokens=0,
+            retries=0,
+        )
+
+    tool_name, tool_args = selection
+    if req.require_approval:
+        approval_id = uuid.uuid4().hex[:12]
+        _pending_approvals[approval_id] = {
+            "message": req.message,
+            "max_tokens": req.max_tokens,
+            "tool_name": tool_name,
+            "tool_args": dict(tool_args),
+        }
+        return MCPSearchResponse(
+            status="pending_approval",
+            approval_id=approval_id,
+            selected_tool=tool_name,
+            source_url=_tool_source_url(tool_name),
+            search_term=str(tool_args.get("query", "")),
+            proposed_arguments=dict(tool_args),
+            total_found=0,
+            answer=(
+                f"Approval required before calling `{tool_name}` "
+                f"with query='{tool_args.get('query', '')}'."
+            ),
+            results=[],
+            prompt_tokens=0,
+            completion_tokens=0,
+            retries=0,
+        )
+
+    mcp_res = await execute_mcp_tool(tool_name, tool_args)
+    context = str(mcp_res.get("context", ""))
+    result = await llm.chat(req.message, req.max_tokens, context=context)
+    return MCPSearchResponse(
+        status="completed",
+        selected_tool=str(mcp_res["selected_tool"]),
+        source_url=str(mcp_res["source_url"]),
+        search_term=str(mcp_res["search_term"]),
+        total_found=int(mcp_res["total_found"]),
+        answer=result.text,
+        results=mcp_res["results"],
+        prompt_tokens=result.prompt_tokens,
+        completion_tokens=result.completion_tokens,
+        retries=result.retries,
+    )
+
+
+@app.post("/mcp/search/confirm", response_model=MCPSearchResponse)
+async def mcp_confirm_search(
+    req: MCPConfirmRequest,
+    llm: Annotated[LLMClient, Depends(get_llm)],
+) -> MCPSearchResponse:
+    pending = _pending_approvals.pop(req.approval_id, None)
+    if pending is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Approval request not found or already processed.",
+        )
+
+    tool_name = str(pending["tool_name"])
+    tool_args: dict[str, Any] = dict(pending["tool_args"])
+    if not req.approved:
+        return MCPSearchResponse(
+            status="rejected",
+            approval_id=req.approval_id,
+            selected_tool=tool_name,
+            source_url=_tool_source_url(tool_name),
+            search_term=str(tool_args.get("query", "")),
+            total_found=0,
+            answer="Tool execution rejected by user.",
+            results=[],
+            prompt_tokens=0,
+            completion_tokens=0,
+            retries=0,
+        )
+
+    if req.edited_query is not None:
+        tool_args["query"] = req.edited_query
+
+    mcp_res = await execute_mcp_tool(tool_name, tool_args)
+    context = str(mcp_res.get("context", ""))
+    result = await llm.chat(
+        str(pending["message"]),
+        int(pending["max_tokens"]),
+        context=context,
+    )
+    return MCPSearchResponse(
+        status="completed",
+        approval_id=req.approval_id,
+        selected_tool=str(mcp_res["selected_tool"]),
+        source_url=str(mcp_res["source_url"]),
+        search_term=str(mcp_res["search_term"]),
+        total_found=int(mcp_res["total_found"]),
+        answer=result.text,
+        results=mcp_res["results"],
+        prompt_tokens=result.prompt_tokens,
+        completion_tokens=result.completion_tokens,
+        retries=result.retries,
+    )
 
 
 @app.exception_handler(AzureSyncError)

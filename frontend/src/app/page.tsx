@@ -4,6 +4,7 @@ import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import {
   ChatMode,
   checkHealth,
+  confirmMcpSearch,
   getApiBaseUrl,
   sendChatMessage,
   triggerAzureSync,
@@ -15,17 +16,22 @@ interface Message {
   role: "user" | "assistant";
   content: string;
   mode?: ChatMode;
+  status?: "completed" | "pending_approval" | "rejected";
+  approvalId?: string;
+  sourceUrl?: string;
+  searchTerm?: string;
   promptTokens?: number;
   completionTokens?: number;
   retries?: number;
   requestId?: string;
+  selectedTool?: string;
   isError?: boolean;
 }
 
 const STARTER_PROMPTS = [
   "Nike Running Shoes detail?",
-  "What is the price of Gaming Laptop?",
-  "Chanel Coco Noir Eau De price and warranty?",
+  "Show me user Emily's email and company",
+  "Find Classic Margherita Pizza recipe ingredients",
   "What is the price of iPhone 16?",
 ];
 
@@ -33,6 +39,9 @@ export default function ChatPage() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [mode, setMode] = useState<ChatMode>("azure");
+  const [requireApproval, setRequireApproval] = useState<boolean>(true);
+  const [editedQueries, setEditedQueries] = useState<Record<string, string>>({});
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [maxTokens, setMaxTokens] = useState<number>(1000);
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState<string | null>(null);
@@ -65,17 +74,28 @@ export default function ChatPage() {
     setLoading(true);
 
     try {
-      const res = await sendChatMessage(text, mode, maxTokens);
+      const res = await sendChatMessage(text, mode, maxTokens, requireApproval);
       const botMsg: Message = {
         id: `a-${Date.now()}`,
         role: "assistant",
         content: res.answer || "(Empty response)",
         mode,
+        status: res.status ?? "completed",
+        approvalId: res.approval_id ?? undefined,
+        sourceUrl: res.source_url,
+        searchTerm: res.search_term,
         promptTokens: res.prompt_tokens,
         completionTokens: res.completion_tokens,
         retries: res.retries,
         requestId: res.requestId,
+        selectedTool: res.selected_tool,
       };
+      if (res.approval_id) {
+        setEditedQueries((prev) => ({
+          ...prev,
+          [res.approval_id as string]: res.search_term ?? "",
+        }));
+      }
       setMessages((prev) => [...prev, botMsg]);
       setHealthy(true);
     } catch (err) {
@@ -104,6 +124,47 @@ export default function ChatPage() {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void handleSend();
+    }
+  }
+
+  async function handleConfirmDecision(msgId: string, approvalId: string, approved: boolean) {
+    setConfirmingId(approvalId);
+    try {
+      const editedQuery = editedQueries[approvalId];
+      const res = await confirmMcpSearch(
+        approvalId,
+        approved,
+        approved ? editedQuery : undefined
+      );
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId
+            ? {
+                ...m,
+                content: res.answer || "(Empty response)",
+                status: res.status ?? "completed",
+                promptTokens: res.prompt_tokens,
+                completionTokens: res.completion_tokens,
+                retries: res.retries,
+                requestId: res.requestId,
+                selectedTool: res.selected_tool,
+                sourceUrl: res.source_url,
+                searchTerm: res.search_term,
+              }
+            : m
+        )
+      );
+    } catch (err) {
+      const errText = err instanceof Error ? err.message : "Confirmation failed";
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId
+            ? { ...m, content: `Error: ${errText}`, status: "completed", isError: true }
+            : m
+        )
+      );
+    } finally {
+      setConfirmingId(null);
     }
   }
 
@@ -183,6 +244,13 @@ export default function ChatPage() {
             >
               Qdrant Vector DB
             </button>
+            <button
+              type="button"
+              className={`mode-btn ${mode === "mcp" ? "active-mcp" : ""}`}
+              onClick={() => setMode("mcp")}
+            >
+              MCP Auto
+            </button>
           </div>
 
           <button
@@ -226,7 +294,11 @@ export default function ChatPage() {
             <p>
               Currently querying{" "}
               <strong>
-                {mode === "azure" ? "Azure AI Search (/chat)" : "Qdrant Vector DB (/qdrant/chat)"}
+                {mode === "azure"
+                  ? "Azure AI Search (/chat)"
+                  : mode === "qdrant"
+                    ? "Qdrant Vector DB (/qdrant/chat)"
+                    : "MCP Auto Router (/mcp/search → Users / Recipes)"}
               </strong>
               . Questions outside your indexed documents will return{" "}
               <code>Requested data is not available.</code>
@@ -250,15 +322,71 @@ export default function ChatPage() {
               key={m.id}
               className={`msg-row ${m.role} ${m.isError ? "error" : ""}`}
             >
-              <div className="msg-bubble">{m.content}</div>
-              {m.role === "assistant" && !m.isError && (
+              {m.status === "pending_approval" && m.approvalId ? (
+                <div className="hitl-card">
+                  <div className="hitl-title">Human-in-the-Loop Approval Required</div>
+                  <div className="hitl-detail">
+                    AI selected MCP tool <code>{m.selectedTool}</code>
+                    {m.sourceUrl ? (
+                      <>
+                        {" "}
+                        → <code>{m.sourceUrl}</code>
+                      </>
+                    ) : null}
+                  </div>
+                  <label className="hitl-input-row">
+                    <span>Search query (editable before running):</span>
+                    <input
+                      type="text"
+                      className="hitl-input"
+                      value={editedQueries[m.approvalId] ?? m.searchTerm ?? ""}
+                      onChange={(e) =>
+                        setEditedQueries((prev) => ({
+                          ...prev,
+                          [m.approvalId as string]: e.target.value,
+                        }))
+                      }
+                      disabled={confirmingId === m.approvalId}
+                    />
+                  </label>
+                  <div className="hitl-actions">
+                    <button
+                      type="button"
+                      className="hitl-approve"
+                      disabled={confirmingId === m.approvalId}
+                      onClick={() => void handleConfirmDecision(m.id, m.approvalId!, true)}
+                    >
+                      {confirmingId === m.approvalId ? "Running..." : "Approve & Run"}
+                    </button>
+                    <button
+                      type="button"
+                      className="hitl-reject"
+                      disabled={confirmingId === m.approvalId}
+                      onClick={() => void handleConfirmDecision(m.id, m.approvalId!, false)}
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="msg-bubble">{m.content}</div>
+              )}
+              {m.role === "assistant" && !m.isError && m.status !== "pending_approval" && (
                 <div className="msg-meta">
                   <span className="meta-pill">
-                    {m.mode === "qdrant" ? "Qdrant" : "Azure Search"}
+                    {m.mode === "qdrant"
+                      ? "Qdrant"
+                      : m.mode === "mcp"
+                        ? `MCP: ${m.selectedTool ?? "auto"}`
+                        : "Azure Search"}
                   </span>
-                  <span className="meta-pill">
-                    Tokens: {m.promptTokens ?? 0} in / {m.completionTokens ?? 0} out
-                  </span>
+                  {m.status === "rejected" ? (
+                    <span className="meta-pill">Rejected by user</span>
+                  ) : (
+                    <span className="meta-pill">
+                      Tokens: {m.promptTokens ?? 0} in / {m.completionTokens ?? 0} out
+                    </span>
+                  )}
                   {typeof m.retries === "number" && m.retries > 0 && (
                     <span className="meta-pill">Retries: {m.retries}</span>
                   )}
@@ -306,6 +434,16 @@ export default function ChatPage() {
         <div className="composer-footer">
           <span>Enter to send · Shift+Enter for new line</span>
           <div className="token-control">
+            {mode === "mcp" && (
+              <label className="hitl-toggle">
+                <input
+                  type="checkbox"
+                  checked={requireApproval}
+                  onChange={(e) => setRequireApproval(e.target.checked)}
+                />
+                <span>Require Approval (HITL)</span>
+              </label>
+            )}
             <label htmlFor="max-tokens">max_tokens:</label>
             <select
               id="max-tokens"

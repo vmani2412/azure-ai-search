@@ -1,11 +1,16 @@
-export type ChatMode = "azure" | "qdrant";
+export type ChatMode = "azure" | "qdrant" | "mcp";
 
 export interface ChatResponse {
+  status?: "completed" | "pending_approval" | "rejected";
+  approval_id?: string | null;
   answer: string;
   prompt_tokens: number;
   completion_tokens: number;
   retries: number;
   requestId?: string;
+  selected_tool?: string;
+  source_url?: string;
+  search_term?: string;
 }
 
 export interface IngestResponse {
@@ -43,13 +48,19 @@ export async function checkHealth(): Promise<boolean> {
 export async function sendChatMessage(
   message: string,
   mode: ChatMode,
-  maxTokens: number
+  maxTokens: number,
+  requireApproval = false
 ): Promise<ChatResponse> {
-  const endpoint = mode === "qdrant" ? "/qdrant/chat" : "/chat";
+  const endpoint =
+    mode === "qdrant" ? "/qdrant/chat" : mode === "mcp" ? "/mcp/search" : "/chat";
   const res = await fetch(`${API_BASE}${endpoint}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message, max_tokens: maxTokens }),
+    body: JSON.stringify({
+      message,
+      max_tokens: maxTokens,
+      require_approval: mode === "mcp" ? requireApproval : false,
+    }),
   });
 
   const requestId = res.headers.get("X-Request-ID") ?? undefined;
@@ -65,6 +76,37 @@ export async function sendChatMessage(
       }
     } catch {
       // keep fallback detail
+    }
+    throw new Error(detail);
+  }
+
+  const data: ChatResponse = await res.json();
+  return { ...data, requestId };
+}
+
+export async function confirmMcpSearch(
+  approvalId: string,
+  approved: boolean,
+  editedQuery?: string
+): Promise<ChatResponse> {
+  const res = await fetch(`${API_BASE}/mcp/search/confirm`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      approval_id: approvalId,
+      approved,
+      edited_query: editedQuery,
+    }),
+  });
+
+  const requestId = res.headers.get("X-Request-ID") ?? undefined;
+  if (!res.ok) {
+    let detail = `Confirmation failed (${res.status})`;
+    try {
+      const errBody = await res.json();
+      if (errBody?.detail) detail = String(errBody.detail);
+    } catch {
+      // ignore
     }
     throw new Error(detail);
   }

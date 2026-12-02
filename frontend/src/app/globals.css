@@ -121,6 +121,11 @@ body {
   color: #c084fc;
 }
 
+.mode-btn.active-mcp {
+  background: rgba(34, 197, 94, 0.2);
+  color: #4ade80;
+}
+
 .action-btn {
   border: 1px solid var(--border);
   background: var(--panel-elevated);
@@ -367,4 +372,85 @@ body {
   border-radius: 6px;
   padding: 2px 6px;
   font-size: 0.76rem;
+}
+
+.hitl-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  color: #cbd5e1;
+}
+
+.hitl-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  border-radius: 12px;
+  padding: 14px;
+  min-width: 300px;
+}
+
+.hitl-title {
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--azure);
+}
+
+.hitl-detail {
+  font-size: 0.82rem;
+  color: #cbd5e1;
+  line-height: 1.45;
+}
+
+.hitl-input-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.hitl-input {
+  background: #0b1120;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  color: var(--text);
+  padding: 7px 10px;
+  font-size: 0.85rem;
+}
+
+.hitl-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.hitl-approve {
+  background: #16a34a;
+  color: #ffffff;
+  border: none;
+  border-radius: 8px;
+  padding: 7px 14px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.hitl-approve:disabled,
+.hitl-reject:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.hitl-reject {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  border-radius: 8px;
+  padding: 7px 14px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
 }
