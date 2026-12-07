@@ -19,6 +19,11 @@ class Settings(BaseSettings):
 
     azure_storage_connection_string: SecretStr | None = None
     azure_storage_container: str = "product"
+    azure_ocr_storage_container: str = "ocr-uploads"
+
+    azure_doc_intel_endpoint: str | None = None
+    azure_doc_intel_api_key: SecretStr | None = None
+    azure_doc_intel_model: str = "prebuilt-layout"
 
     qdrant_url: str = "http://localhost:6333"
     qdrant_api_key: SecretStr | None = None

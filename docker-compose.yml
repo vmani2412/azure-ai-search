@@ -22,7 +22,7 @@ services:
       - QDRANT_URL=http://qdrant:6333
       - DOCS_DIR=docs
     volumes:
-      - ./docs:/app/docs:ro
+      - ./docs:/app/docs
       - ./.git:/app/.git:ro
     restart: unless-stopped
 
