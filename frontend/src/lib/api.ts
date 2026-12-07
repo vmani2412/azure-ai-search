@@ -28,6 +28,18 @@ export interface AzureSyncResponse {
   verified_search_hits: number;
 }
 
+export type OCREngine = "auto" | "vision" | "document_intelligence";
+
+export interface OCRResponse {
+  engine_used: string;
+  filename: string;
+  extracted_text: string;
+  saved_path?: string | null;
+  blob_path?: string | null;
+  azure_indexed?: boolean;
+  search_index?: string | null;
+}
+
 const API_BASE = (
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"
 ).replace(/\/+$/, "");
@@ -128,6 +140,45 @@ export async function triggerAzureSync(): Promise<AzureSyncResponse> {
   const res = await fetch(`${API_BASE}/azure/sync`, { method: "POST" });
   if (!res.ok) {
     let detail = `Azure sync failed (${res.status})`;
+    try {
+      const errBody = await res.json();
+      if (errBody?.detail) detail = String(errBody.detail);
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
+export async function extractOcrFromFile(
+  file: File,
+  engine: OCREngine = "auto",
+  saveToDocs = false,
+  uploadToAzure = true
+): Promise<OCRResponse> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("Failed to read file"));
+    reader.readAsDataURL(file);
+  });
+
+  const res = await fetch(`${API_BASE}/ocr/extract`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      filename: file.name,
+      content_type: file.type || "image/png",
+      content_base64: dataUrl,
+      engine,
+      save_to_docs: saveToDocs,
+      upload_to_azure: uploadToAzure,
+    }),
+  });
+
+  if (!res.ok) {
+    let detail = `OCR failed (${res.status})`;
     try {
       const errBody = await res.json();
       if (errBody?.detail) detail = String(errBody.detail);

@@ -15,6 +15,7 @@ from app.services.llm import (
     RateLimitExhaustedError,
     backoff_delay,
 )
+from app.services.ocr import OCRError, OCRService
 from app.services.qdrant import QdrantService, load_docs_from_folder
 from app.services.search import SearchClient
 
@@ -26,6 +27,8 @@ def make_settings(**kw: Any) -> Settings:
         "azure_openai_deployment": "d",
         "azure_search_endpoint": None,
         "azure_search_api_key": None,
+        "azure_doc_intel_endpoint": None,
+        "azure_doc_intel_api_key": None,
         "llm_max_retries": 3,
         "llm_base_delay_s": 1.0,
         "llm_max_delay_s": 8.0,
@@ -310,4 +313,78 @@ async def test_azure_sync_and_verify(tmp_path: Any) -> None:
         assert res["blobs_uploaded"] == ["sproduct.json"]
         assert res["documents_indexed"] == 1
         assert res["verified_search_hits"] == 1
+        ocr_sync = await svc.upload_and_index_ocr_document(
+            filename="receipt.png",
+            raw_bytes=b"png-bytes",
+            content_type="image/png",
+            extracted_text="Total: $25",
+        )
+        assert ocr_sync["blob_path"] == "ocr-uploads/receipt.png"
+        assert ocr_sync["azure_indexed"] is True
         assert AzureSyncError is not None
+
+
+async def test_ocr_vision_and_document_intelligence(tmp_path: Any) -> None:
+    import base64
+
+    sample_b64 = base64.b64encode(b"fake-image-bytes").decode("utf-8")
+
+    # 1. Azure OpenAI Vision path (auto-selected for images when Doc Intel not configured)
+    vision_svc = OCRService(
+        make_settings(docs_dir=str(tmp_path)),
+        completions=FakeCompletions([Resp()]),
+    )
+    v_res = await vision_svc.extract(
+        filename="receipt.png",
+        content_type="image/png",
+        content_base64=f"data:image/png;base64,{sample_b64}",
+        engine="auto",
+        save_to_docs=True,
+    )
+    assert v_res["engine_used"] == "vision"
+    assert v_res["extracted_text"] == "hi"
+    assert v_res["saved_path"] is not None
+
+    # 2. Azure AI Document Intelligence path (202 Accepted -> poll -> succeeded)
+    poll_count = 0
+
+    def doc_intel_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal poll_count
+        if request.method == "POST":
+            return httpx.Response(
+                202,
+                headers={"Operation-Location": "https://doc.cognitiveservices.azure.com/ops/1"},
+            )
+        poll_count += 1
+        if poll_count == 1:
+            return httpx.Response(200, json={"status": "running"})
+        return httpx.Response(
+            200,
+            json={"status": "succeeded", "analyzeResult": {"content": "# Invoice\nTotal: $42"}},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(doc_intel_handler)) as hc:
+        di_svc = OCRService(
+            make_settings(
+                azure_doc_intel_endpoint="https://doc.cognitiveservices.azure.com/",
+                azure_doc_intel_api_key=SecretStr("doc-key"),
+            ),
+            http_client=hc,
+            sleep=SleepRecorder(),
+        )
+        di_res = await di_svc.extract(
+            filename="invoice.pdf",
+            content_type="application/pdf",
+            content_base64=sample_b64,
+            engine="auto",
+        )
+        assert di_res["engine_used"] == "document_intelligence"
+        assert "Invoice" in di_res["extracted_text"]
+
+    # 3. Invalid base64 raises OCRError
+    with pytest.raises(OCRError):
+        await vision_svc.extract(
+            filename="bad.png",
+            content_type="image/png",
+            content_base64="not-valid-base64!!!",
+        )

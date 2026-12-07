@@ -378,3 +378,144 @@ class AzureSyncService:
             "documents_indexed": len(docs_to_index),
             "verified_search_hits": total_hits,
         }
+
+    async def upload_bytes_to_blob(
+        self,
+        blob_name: str,
+        content: bytes,
+        content_type: str,
+        container_name: str | None = None,
+    ) -> str | None:
+        """Upload a single file's bytes to Azure Blob Storage; returns blob path or None."""
+        conn_secret = self._s.azure_storage_connection_string
+        if not conn_secret or not conn_secret.get_secret_value().strip():
+            return None
+
+        conn = _parse_conn_str(conn_secret.get_secret_value())
+        account = conn.get("AccountName", "")
+        key = conn.get("AccountKey", "")
+        suffix = conn.get("EndpointSuffix", "core.windows.net")
+        if not account or not key:
+            raise AzureSyncError(
+                "Invalid AZURE_STORAGE_CONNECTION_STRING (missing AccountName/AccountKey)."
+            )
+
+        container = container_name or self._s.azure_storage_container
+        ms_date = format_datetime(datetime.now(UTC), usegmt=True)
+        container_path = f"/{container}"
+        c_auth = _sign_blob_request(
+            "PUT",
+            account,
+            key,
+            container_path,
+            0,
+            "",
+            ms_date,
+            query_params={"restype": "container"},
+        )
+        c_resp = await self._http.put(
+            f"https://{account}.blob.{suffix}{container_path}",
+            params={"restype": "container"},
+            headers={
+                "x-ms-date": ms_date,
+                "x-ms-version": "2021-08-06",
+                "Authorization": c_auth,
+            },
+        )
+        if c_resp.status_code not in (201, 409):
+            raise AzureSyncError(f"Blob container error ({c_resp.status_code}): {c_resp.text}")
+
+        clean_name = blob_name.lstrip("/").replace("\\", "/")
+        ms_date = format_datetime(datetime.now(UTC), usegmt=True)
+        blob_path = f"/{container}/{clean_name}"
+        b_auth = _sign_blob_request(
+            "PUT",
+            account,
+            key,
+            blob_path,
+            len(content),
+            content_type,
+            ms_date,
+            extra_headers={"x-ms-blob-type": "BlockBlob"},
+        )
+        b_resp = await self._http.put(
+            f"https://{account}.blob.{suffix}{blob_path}",
+            content=content,
+            headers={
+                "x-ms-date": ms_date,
+                "x-ms-version": "2021-08-06",
+                "x-ms-blob-type": "BlockBlob",
+                "Content-Type": content_type,
+                "Content-Length": str(len(content)),
+                "Authorization": b_auth,
+            },
+        )
+        if b_resp.status_code not in (200, 201):
+            raise AzureSyncError(
+                f"Blob upload error for {clean_name} ({b_resp.status_code}): {b_resp.text}"
+            )
+        return f"{container}/{clean_name}"
+
+    async def upload_and_index_ocr_document(
+        self,
+        *,
+        filename: str,
+        raw_bytes: bytes,
+        content_type: str,
+        extracted_text: str,
+    ) -> dict[str, Any]:
+        """Upload raw file to Azure Blob Storage and index extracted OCR text in Azure AI Search."""
+        blob_path = await self.upload_bytes_to_blob(
+            filename,
+            raw_bytes,
+            content_type,
+            container_name=self._s.azure_ocr_storage_container,
+        )
+
+        indexed = False
+        index_name = self._s.azure_search_index
+        if (
+            extracted_text.strip()
+            and self._s.azure_search_endpoint
+            and self._s.azure_search_api_key
+            and self._s.azure_search_api_key.get_secret_value().strip()
+        ):
+            endpoint = self._s.azure_search_endpoint.rstrip("/")
+            api_key = self._s.azure_search_api_key.get_secret_value()
+            headers = {"Content-Type": "application/json", "api-key": api_key}
+
+            doc_id = (
+                base64.urlsafe_b64encode(f"ocr:{filename}".encode()).decode("utf-8").rstrip("=")
+            )
+            doc = {
+                "@search.action": "mergeOrUpload",
+                "id": doc_id,
+                "title": filename,
+                "product_id": doc_id[:16],
+                "name": filename,
+                "category": "ocr_document",
+                "price": 0,
+                "description": extracted_text,
+            }
+            push_resp = await self._http.post(
+                f"{endpoint}/indexes/{index_name}/docs/index",
+                params={"api-version": "2024-07-01"},
+                headers=headers,
+                json={"value": [doc]},
+            )
+            if push_resp.status_code in (401, 403):
+                raise AzureSyncError(
+                    "AZURE_SEARCH_API_KEY cannot write to the index. "
+                    "Set AZURE_SEARCH_API_KEY to your Primary Admin Key from learnaisearch24."
+                )
+            if push_resp.status_code not in (200, 207):
+                raise AzureSyncError(
+                    f"Azure Search OCR indexing failed ({push_resp.status_code}): {push_resp.text}"
+                )
+            indexed = True
+
+        return {
+            "blob_path": blob_path,
+            "azure_indexed": indexed,
+            "search_index": index_name if indexed else None,
+        }

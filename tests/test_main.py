@@ -4,7 +4,7 @@ import logging
 from httpx import ASGITransport, AsyncClient, MockTransport, Request, Response
 
 from app.logging_conf import JsonFormatter, request_id_var, setup_logging
-from app.main import app, get_azure_sync, get_llm, get_qdrant, get_search
+from app.main import app, get_azure_sync, get_llm, get_ocr, get_qdrant, get_search
 from app.mcp_server import (
     MCP_SEARCH_TOOL_DEFINITIONS,
     execute_mcp_tool,
@@ -383,5 +383,47 @@ async def test_mcp_hitl_approve_and_reject_flow() -> None:
                 json={"approval_id": approval_id, "approved": True},
             )
             assert missing_resp.status_code == 404
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_ocr_extract_endpoint() -> None:
+    class StubOCR:
+        async def extract(self, **kwargs: object) -> dict[str, object]:
+            return {
+                "engine_used": "vision",
+                "filename": "receipt.png",
+                "extracted_text": "Total: $25.00",
+                "saved_path": None,
+            }
+
+    class StubAzureOCR:
+        async def upload_and_index_ocr_document(self, **kwargs: object) -> dict[str, object]:
+            return {
+                "blob_path": "product/ocr/receipt.png",
+                "azure_indexed": True,
+                "search_index": "search-1794318221652",
+            }
+
+    app.dependency_overrides[get_ocr] = lambda: StubOCR()  # type: ignore[return-value]
+    app.dependency_overrides[get_azure_sync] = lambda: StubAzureOCR()  # type: ignore[return-value]
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            resp = await ac.post(
+                "/ocr/extract",
+                json={
+                    "filename": "receipt.png",
+                    "content_type": "image/png",
+                    "content_base64": "ZmFrZQ==",
+                    "engine": "vision",
+                    "upload_to_azure": True,
+                },
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["engine_used"] == "vision"
+            assert data["extracted_text"] == "Total: $25.00"
+            assert data["blob_path"] == "product/ocr/receipt.png"
+            assert data["azure_indexed"] is True
     finally:
         app.dependency_overrides.clear()

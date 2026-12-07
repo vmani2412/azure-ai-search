@@ -1,10 +1,11 @@
 "use client";
 
-import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
+import { ChangeEvent, FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import {
   ChatMode,
   checkHealth,
   confirmMcpSearch,
+  extractOcrFromFile,
   getApiBaseUrl,
   sendChatMessage,
   triggerAzureSync,
@@ -49,6 +50,7 @@ export default function ChatPage() {
   const [toast, setToast] = useState<{ type: "info" | "error"; text: string } | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     checkHealth().then(setHealthy);
@@ -206,6 +208,47 @@ export default function ChatPage() {
     }
   }
 
+  async function handleOcrFileChange(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    setSyncing("ocr");
+    setToast(null);
+    setMessages((prev) => [
+      ...prev,
+      { id: `u-${Date.now()}`, role: "user", content: `[OCR Upload] ${file.name}` },
+    ]);
+
+    try {
+      const res = await extractOcrFromFile(file, "auto", false, true);
+      const statusParts = [`OCR (${res.engine_used})`];
+      if (res.blob_path) statusParts.push(`Blob: ${res.blob_path}`);
+      if (res.azure_indexed) statusParts.push(`Indexed: ${res.search_index}`);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `a-${Date.now()}`,
+          role: "assistant",
+          content: res.extracted_text || "(No text detected in document)",
+          selectedTool: statusParts.join(" · "),
+          mode: "mcp",
+          promptTokens: 0,
+          completionTokens: 0,
+        },
+      ]);
+      setToast({
+        type: "info",
+        text: `OCR done (${res.engine_used})${res.blob_path ? ` · Uploaded to Blob "${res.blob_path}"` : ""}${res.azure_indexed ? ` · Indexed in "${res.search_index}"` : ""}.`,
+      });
+    } catch (err) {
+      const errText = err instanceof Error ? err.message : "OCR extraction failed";
+      setToast({ type: "error", text: errText });
+    } finally {
+      setSyncing(null);
+    }
+  }
+
   return (
     <main className="app-shell">
       <header className="header">
@@ -269,6 +312,22 @@ export default function ChatPage() {
             onClick={handleAzureSync}
           >
             {syncing === "azure" ? "Syncing..." : "Sync Azure"}
+          </button>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*,.pdf"
+            style={{ display: "none" }}
+            onChange={(e) => void handleOcrFileChange(e)}
+          />
+          <button
+            type="button"
+            className="action-btn"
+            disabled={syncing !== null}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            {syncing === "ocr" ? "Scanning..." : "OCR Upload"}
           </button>
         </div>
       </header>

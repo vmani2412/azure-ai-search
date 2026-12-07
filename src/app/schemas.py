@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -48,3 +50,22 @@ class MCPConfirmRequest(BaseModel):
     approval_id: str = Field(..., min_length=1)
     approved: bool
     edited_query: str | None = None
+
+
+class OCRRequest(BaseModel):
+    filename: str = Field(default="document.png", min_length=1, max_length=255)
+    content_type: str = Field(default="image/png", min_length=3, max_length=100)
+    content_base64: str = Field(..., min_length=4)
+    engine: Literal["auto", "vision", "document_intelligence"] = "auto"
+    save_to_docs: bool = False
+    upload_to_azure: bool = True
+
+
+class OCRResponse(BaseModel):
+    engine_used: str
+    filename: str
+    extracted_text: str
+    saved_path: str | None = None
+    blob_path: str | None = None
+    azure_indexed: bool = False
+    search_index: str | None = None

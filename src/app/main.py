@@ -1,3 +1,4 @@
+import base64
 import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -26,6 +27,8 @@ from app.schemas import (
     IngestResponse,
     MCPConfirmRequest,
     MCPSearchResponse,
+    OCRRequest,
+    OCRResponse,
 )
 from app.services.azure_sync import AzureSyncError, AzureSyncService
 from app.services.llm import (
@@ -34,6 +37,7 @@ from app.services.llm import (
     LLMClient,
     RateLimitExhaustedError,
 )
+from app.services.ocr import OCRError, OCRService
 from app.services.qdrant import QdrantService
 from app.services.search import SearchClient
 
@@ -48,6 +52,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.search = SearchClient(settings)
     app.state.qdrant = QdrantService(settings)
     app.state.azure_sync = AzureSyncService(settings)
+    app.state.ocr = OCRService(settings)
     yield
 
 
@@ -112,6 +117,11 @@ def get_azure_sync(request: Request) -> AzureSyncService:
     return sync
 
 
+def get_ocr(request: Request) -> OCRService:
+    ocr: OCRService = request.app.state.ocr
+    return ocr
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -169,6 +179,49 @@ async def azure_sync_docs(
 ) -> AzureSyncResponse:
     res = await azure_sync.sync_and_verify()
     return AzureSyncResponse(**res)
+
+
+@app.post("/ocr/extract", response_model=OCRResponse)
+async def ocr_extract(
+    req: OCRRequest,
+    ocr: Annotated[OCRService, Depends(get_ocr)],
+    azure_sync: Annotated[AzureSyncService, Depends(get_azure_sync)],
+) -> OCRResponse:
+    res = await ocr.extract(
+        filename=req.filename,
+        content_type=req.content_type,
+        content_base64=req.content_base64,
+        engine=req.engine,
+        save_to_docs=req.save_to_docs,
+    )
+    blob_path: str | None = None
+    azure_indexed = False
+    search_index: str | None = None
+
+    if req.upload_to_azure:
+        raw_b64 = req.content_base64.strip()
+        if "," in raw_b64 and raw_b64.lower().startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1].strip()
+        raw_bytes = base64.b64decode(raw_b64)
+        sync_res = await azure_sync.upload_and_index_ocr_document(
+            filename=req.filename,
+            raw_bytes=raw_bytes,
+            content_type=req.content_type,
+            extracted_text=str(res["extracted_text"]),
+        )
+        blob_path = sync_res.get("blob_path")
+        azure_indexed = bool(sync_res.get("azure_indexed", False))
+        search_index = sync_res.get("search_index")
+
+    return OCRResponse(
+        engine_used=str(res["engine_used"]),
+        filename=str(res["filename"]),
+        extracted_text=str(res["extracted_text"]),
+        saved_path=res.get("saved_path"),
+        blob_path=blob_path,
+        azure_indexed=azure_indexed,
+        search_index=search_index,
+    )
 
 
 @app.get("/mcp/commits")
@@ -320,6 +373,14 @@ async def azure_sync_failed(_: Request, exc: AzureSyncError) -> JSONResponse:
     return JSONResponse(
         status_code=400,
         content={"error": "azure_sync_error", "detail": str(exc)},
+    )
+
+
+@app.exception_handler(OCRError)
+async def ocr_failed(_: Request, exc: OCRError) -> JSONResponse:
+    return JSONResponse(
+        status_code=400,
+        content={"error": "ocr_error", "detail": str(exc)},
     )
 
 
