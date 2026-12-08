@@ -225,6 +225,8 @@ export default function ChatPage() {
       const statusParts = [`OCR (${res.engine_used})`];
       if (res.blob_path) statusParts.push(`Blob: ${res.blob_path}`);
       if (res.azure_indexed) statusParts.push(`Indexed: ${res.search_index}`);
+      const piiCount = Object.values(res.pii_redacted ?? {}).reduce((a, b) => a + b, 0);
+      if (piiCount > 0) statusParts.push(`PII Redacted: ${piiCount}`);
       setMessages((prev) => [
         ...prev,
         {

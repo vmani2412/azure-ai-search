@@ -38,6 +38,7 @@ export interface OCRResponse {
   blob_path?: string | null;
   azure_indexed?: boolean;
   search_index?: string | null;
+  pii_redacted?: Record<string, number>;
 }
 
 const API_BASE = (

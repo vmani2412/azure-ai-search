@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 from app.config import Settings
+from app.services.pii_guard import redact_text, sanitize_json_obj
 
 log = logging.getLogger(__name__)
 
@@ -119,11 +120,13 @@ def load_docs_from_folder(docs_dir: str | Path) -> list[dict[str, str]]:
             else:
                 items = [parsed]
             for item in items:
-                formatted = _format_record(rel_name, item)
+                clean_item = sanitize_json_obj(item, block_secrets=True)
+                formatted = _format_record(rel_name, clean_item)
                 if formatted:
                     records.append({"source": rel_name, "text": formatted})
         else:
-            formatted = _format_record(rel_name, raw)
+            clean_raw = redact_text(raw, block_secrets=True).text
+            formatted = _format_record(rel_name, clean_raw)
             if formatted:
                 records.append({"source": rel_name, "text": formatted})
 

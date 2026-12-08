@@ -38,6 +38,7 @@ from app.services.llm import (
     RateLimitExhaustedError,
 )
 from app.services.ocr import OCRError, OCRService
+from app.services.pii_guard import SensitiveSecretError
 from app.services.qdrant import QdrantService
 from app.services.search import SearchClient
 
@@ -221,6 +222,7 @@ async def ocr_extract(
         blob_path=blob_path,
         azure_indexed=azure_indexed,
         search_index=search_index,
+        pii_redacted=res.get("pii_redacted") or {},
     )
 
 
@@ -381,6 +383,18 @@ async def ocr_failed(_: Request, exc: OCRError) -> JSONResponse:
     return JSONResponse(
         status_code=400,
         content={"error": "ocr_error", "detail": str(exc)},
+    )
+
+
+@app.exception_handler(SensitiveSecretError)
+async def sensitive_secret_blocked(_: Request, exc: SensitiveSecretError) -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error": "sensitive_secret_blocked",
+            "detail": str(exc),
+            "categories": exc.categories,
+        },
     )
 
 

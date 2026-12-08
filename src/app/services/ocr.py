@@ -12,6 +12,7 @@ import httpx
 from openai import AsyncAzureOpenAI
 
 from app.config import Settings
+from app.services.pii_guard import redact_text
 
 log = logging.getLogger(__name__)
 
@@ -200,6 +201,9 @@ class OCRService:
         else:
             extracted = await self.extract_with_vision(clean_b64, content_type)
 
+        redaction = redact_text(extracted, block_secrets=True)
+        extracted = redaction.text
+
         saved_path: str | None = None
         if save_to_docs and extracted:
             saved_path = _save_extracted_text(self._s.docs_dir, filename, extracted)
@@ -212,6 +216,7 @@ class OCRService:
                     "filename": filename,
                     "chars": len(extracted),
                     "saved": saved_path is not None,
+                    "pii_redacted": redaction.counts,
                 }
             },
         )
@@ -220,4 +225,5 @@ class OCRService:
             "filename": filename,
             "extracted_text": extracted,
             "saved_path": saved_path,
+            "pii_redacted": redaction.counts,
         }

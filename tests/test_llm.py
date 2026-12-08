@@ -16,6 +16,7 @@ from app.services.llm import (
     backoff_delay,
 )
 from app.services.ocr import OCRError, OCRService
+from app.services.pii_guard import SensitiveSecretError, redact_text, sanitize_json_obj
 from app.services.qdrant import QdrantService, load_docs_from_folder
 from app.services.search import SearchClient
 
@@ -388,3 +389,37 @@ async def test_ocr_vision_and_document_intelligence(tmp_path: Any) -> None:
             content_type="image/png",
             content_base64="not-valid-base64!!!",
         )
+
+
+def test_pii_redaction_and_secret_blocking() -> None:
+    raw = (
+        "Contact jane.doe@example.com or +1-555-234-5678. "
+        "SSN: 123-45-6789, PAN: ABCDE1234F, Aadhaar: 2345 6789 0123, "
+        "IP: 192.168.1.10, Card: 4532-0151-1283-0366."
+    )
+    res = redact_text(raw)
+    assert "[REDACTED_EMAIL]" in res.text
+    assert "[REDACTED_PHONE]" in res.text
+    assert "[REDACTED_SSN]" in res.text
+    assert "[REDACTED_PAN]" in res.text
+    assert "[REDACTED_AADHAAR]" in res.text
+    assert "[REDACTED_IP]" in res.text
+    assert "[REDACTED_CREDIT_CARD]" in res.text
+    assert "jane.doe@example.com" not in res.text
+    assert res.total_redacted >= 7
+
+    # High-risk secret raises SensitiveSecretError
+    with pytest.raises(SensitiveSecretError) as ei:
+        redact_text("My key is sk-proj-1234567890abcdefghijklmno")
+    assert "OPENAI_API_KEY" in ei.value.categories
+
+    # JSON sanitizer strips sensitive keys like reviewerEmail and redacts strings
+    cleaned = sanitize_json_obj(
+        {
+            "title": "Mascara",
+            "reviewerEmail": "eleanor@dummyjson.com",
+            "note": "Reach out to bob@company.com",
+        }
+    )
+    assert cleaned["reviewerEmail"] == "[REDACTED]"
+    assert cleaned["note"] == "Reach out to [REDACTED_EMAIL]"

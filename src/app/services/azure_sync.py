@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 
 from app.config import Settings
+from app.services.pii_guard import redact_text, sanitize_json_obj
 
 log = logging.getLogger(__name__)
 
@@ -95,6 +96,7 @@ def _extract_items_for_azure_index(docs_dir: str | Path) -> list[dict[str, Any]]
             items = [raw]
 
         for item in items:
+            item = sanitize_json_obj(item, block_secrets=True)
             idx += 1
             raw_key = f"{rel_name}:{idx}"
             doc_id = base64.urlsafe_b64encode(raw_key.encode("utf-8")).decode("utf-8").rstrip("=")
@@ -472,10 +474,11 @@ class AzureSyncService:
             container_name=self._s.azure_ocr_storage_container,
         )
 
+        safe_text = redact_text(extracted_text, block_secrets=True).text
         indexed = False
         index_name = self._s.azure_search_index
         if (
-            extracted_text.strip()
+            safe_text.strip()
             and self._s.azure_search_endpoint
             and self._s.azure_search_api_key
             and self._s.azure_search_api_key.get_secret_value().strip()
@@ -495,7 +498,7 @@ class AzureSyncService:
                 "name": filename,
                 "category": "ocr_document",
                 "price": 0,
-                "description": extracted_text,
+                "description": safe_text,
             }
             push_resp = await self._http.post(
                 f"{endpoint}/indexes/{index_name}/docs/index",

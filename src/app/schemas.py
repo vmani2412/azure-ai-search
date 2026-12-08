@@ -69,3 +69,4 @@ class OCRResponse(BaseModel):
     blob_path: str | None = None
     azure_indexed: bool = False
     search_index: str | None = None
+    pii_redacted: dict[str, int] = Field(default_factory=dict)
